@@ -216,6 +216,15 @@ func (t *tree[K, V]) releaseNode(n *node[K, V]) {
 	}
 }
 
+// releaseValue returns a value occurrence that is being discarded back to the
+// user-provided release callback. Values that are transferred to a returned
+// Extract remain owned by the caller and must not be released here.
+func (t *tree[K, V]) releaseValue(value V) {
+	if t.dataRelease != nil {
+		t.dataRelease(value)
+	}
+}
+
 func (t *tree[K, V]) copyNode(n *node[K, V]) *node[K, V] {
 	n2 := t.newNode(n.leaf())
 	n2.len = n.len
@@ -1665,8 +1674,12 @@ func (t *tree[K, V]) nodeDrainAt(n *node[K, V], offset, index, count int,
 		dr.start = offset + i
 		nlen := n.len
 		for j := i; count > 0 && j < n.len && nlen > limit; j++ {
-			if !noret {
-				list.pushItem(n.keys[j], n.values[j])
+			key := n.keys[j]
+			value := n.values[j]
+			if noret {
+				t.releaseValue(value)
+			} else {
+				list.pushItem(key, value)
 			}
 			nlen--
 			count--
@@ -1699,9 +1712,15 @@ func (t *tree[K, V]) nodeDrainAt(n *node[K, V], offset, index, count int,
 		// take entire node
 		dr.start = offset
 		dr.count = n.branch.counts[i+1] + 1
-		if !noret {
+		child := n.branch.children[i+1]
+		if noret {
+			// Discard the separator and the detached subtree; releaseNode
+			// decrements rc so a clone still sharing the subtree keeps it.
+			t.releaseValue(n.values[i])
+			t.releaseNode(child)
+		} else {
 			list.pushItem(n.keys[i], n.values[i])
-			list.pushNode(n.branch.children[i+1], n.branch.counts[i+1])
+			list.pushNode(child, n.branch.counts[i+1])
 		}
 		// count -= n.branch.counts[i+1] + 1
 		copy(n.keys[i:], n.keys[i+1:n.len])
@@ -1724,7 +1743,9 @@ func (t *tree[K, V]) nodeDrainAt(n *node[K, V], offset, index, count int,
 		// take one item
 		dr.start = offset
 		dr.count = 1
-		if !noret {
+		if noret {
+			t.releaseValue(n.values[i])
+		} else {
 			list.pushItem(n.keys[i], n.values[i])
 		}
 		t.cowChild(n, i, true)
@@ -1748,8 +1769,12 @@ func (t *tree[K, V]) nodeDrainAt(n *node[K, V], offset, index, count int,
 			dr.start = offset
 		}
 		dr.count += n.branch.counts[i] + 1
-		if !noret {
-			list.pushNode(n.branch.children[i], n.branch.counts[i])
+		child := n.branch.children[i]
+		if noret {
+			t.releaseNode(child)
+			t.releaseValue(n.values[i])
+		} else {
+			list.pushNode(child, n.branch.counts[i])
 			list.pushItem(n.keys[i], n.values[i])
 		}
 		count -= n.branch.counts[i] + 1
@@ -1778,9 +1803,13 @@ func (t *tree[K, V]) nodeDrainAt(n *node[K, V], offset, index, count int,
 			dr.start = offset + n.branch.counts[i]
 		}
 		dr.count += n.branch.counts[i+1] + 1
-		if !noret {
+		child := n.branch.children[i+1]
+		if noret {
+			t.releaseValue(n.values[i])
+			t.releaseNode(child)
+		} else {
 			list.pushItem(n.keys[i], n.values[i])
-			list.pushNode(n.branch.children[i+1], n.branch.counts[i+1])
+			list.pushNode(child, n.branch.counts[i+1])
 		}
 		count -= n.branch.counts[i+1] + 1
 		copy(n.keys[i:], n.keys[i+1:n.len])
@@ -1846,7 +1875,7 @@ func (t *tree[K, V]) drainAt0(index, count int, noret bool) extract2[K, V] {
 
 // DrainOptions for deleting a range of items from a collection.
 type DrainOptions struct {
-	NoReturn     bool // Do not return items
+	NoReturn     bool // Do not return items; discarded values are released through the Release callback
 	MinExclusive bool // Exclude the min arg
 	MaxInclusive bool // Include the max arg
 }
@@ -1867,6 +1896,9 @@ func (t *tree[K, V]) DrainAt(index, count int, opts DrainOptions,
 	if count < 0 {
 		count = 0
 	}
+	if index > t.count {
+		index = t.count
+	}
 	if index+count > t.count {
 		count = t.count - index
 	}
@@ -1875,10 +1907,12 @@ func (t *tree[K, V]) DrainAt(index, count int, opts DrainOptions,
 	}
 	if index == 0 && count == t.count {
 		var list extract2[K, V]
-		if !noret {
+		if noret {
+			t.Release()
+		} else {
 			list.pushNode(t.root, t.count)
+			t.Clear()
 		}
-		t.Clear()
 		return &list
 	}
 	list := t.drainAt0(index, count, noret)

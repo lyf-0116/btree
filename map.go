@@ -262,12 +262,14 @@ func (b *Map[K, V]) Action(key K, action func(V) (V, Action)) {
 				case ActionDelete:
 					if fanout < 256 && n.leaf() && n.len > minItems {
 						// delete in-place and fixup counts
+						oldValue := n.values[i]
 						copy(n.keys[i:n.len-1], n.keys[i+1:n.len])
 						n.keys[n.len-1] = emptyKey
 						copy(n.values[i:n.len-1], n.values[i+1:n.len])
 						n.values[n.len-1] = emptyValue
 						n.len--
 						b.tree.count--
+						b.tree.releaseValue(oldValue)
 						n := b.tree.root
 						for i := 0; i < depth; i++ {
 							n.branch.counts[path[i]]--
@@ -275,7 +277,10 @@ func (b *Map[K, V]) Action(key K, action func(V) (V, Action)) {
 						}
 					} else {
 						// fallback to standard deletion
-						b.Delete(key)
+						oldValue, deleted := b.Delete(key)
+						if deleted {
+							b.tree.releaseValue(oldValue)
+						}
 					}
 				}
 				return
